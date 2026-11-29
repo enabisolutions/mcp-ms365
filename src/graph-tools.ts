@@ -393,6 +393,88 @@ const SIGNATURE_HTML_TOOLS = new Set<string>([
   ...COMMENT_IS_HTML_TOOLS,
 ]);
 
+const FONT_MARKER_OPEN = '<!--ms365-font-->';
+const FONT_MARKER_CLOSE = '<!--/ms365-font-->';
+
+// Outlook's native compose font. A Graph-created draft carries no font, so raw
+// HTML renders in the browser default (Times New Roman) next to a signature
+// that has its own styling.
+const DEFAULT_DRAFT_FONT_FAMILY = "Aptos, 'Aptos Display', Calibri, Helvetica, Arial, sans-serif";
+const DEFAULT_DRAFT_FONT_SIZE = '12pt';
+
+// Both overrides are written into a double-quoted style attribute, so they are
+// restricted to characters that cannot close the attribute or start markup.
+const SAFE_FONT_FAMILY_PATTERN = /^[A-Za-z0-9 ,'\-_.]+$/;
+const SAFE_FONT_SIZE_PATTERN = /^\d+(\.\d+)?(pt|px|em|rem|%)$/;
+
+function fontSetting(envName: string, safePattern: RegExp, fallback: string): string {
+  const raw = process.env[envName]?.trim();
+  if (!raw) {
+    return fallback;
+  }
+  if (!safePattern.test(raw)) {
+    logger.warn(`Ignoring ${envName}: value contains characters not allowed in a font style.`);
+    return fallback;
+  }
+  return raw;
+}
+
+function draftFontStyle(): string {
+  const family = fontSetting(
+    'MS365_MCP_DRAFT_FONT_FAMILY',
+    SAFE_FONT_FAMILY_PATTERN,
+    DEFAULT_DRAFT_FONT_FAMILY
+  );
+  const size = fontSetting(
+    'MS365_MCP_DRAFT_FONT_SIZE',
+    SAFE_FONT_SIZE_PATTERN,
+    DEFAULT_DRAFT_FONT_SIZE
+  );
+  return `font-family: ${family}; font-size: ${size};`;
+}
+
+// Where the caller's own text ends: our signature block, or the quoted history
+// Outlook appends below a reply or forward (the appendonsend anchor, the
+// divRplyFwdMsg header, or the tabindex=-1 horizontal rule).
+const WRAP_BOUNDARY_PATTERN =
+  /<!--ms365-signature-->|<div\s+id=["']?(?:appendonsend|divRplyFwdMsg)["']?|<hr\b[^>]*\btabindex=["']?-1/i;
+
+// The first element of the body, skipping leading whitespace and comments.
+const FIRST_OPENING_TAG_PATTERN = /^\s*(?:<!--[\s\S]*?-->\s*)*<[a-z][a-z0-9-]*\b([^>]*)>/i;
+const STYLE_ATTRIBUTE_PATTERN = /\bstyle\s*=\s*(?:"([^"]*)"|'([^']*)')/i;
+
+function setsOutermostFontFamily(html: string): boolean {
+  const tag = FIRST_OPENING_TAG_PATTERN.exec(html);
+  if (!tag) {
+    return false;
+  }
+  const style = STYLE_ATTRIBUTE_PATTERN.exec(tag[1]);
+  const declarations = style?.[1] ?? style?.[2] ?? '';
+  return /(^|;)\s*font-family\s*:/i.test(declarations);
+}
+
+/**
+ * Idempotent native-font wrapping for an HTML message body.
+ *
+ * Wraps only the caller's own text: anything from a signature block or from
+ * quoted history onward is left verbatim, outside the wrapper. Returns the
+ * input unchanged when it already carries the font marker (a retry or second
+ * pass), when its first element already sets font-family (the caller chose a
+ * font), or when there is no caller text above the boundary.
+ */
+export function wrapHtmlInDraftFont(html: string): string {
+  if (html.includes(FONT_MARKER_OPEN)) {
+    return html;
+  }
+  const boundary = html.search(WRAP_BOUNDARY_PATTERN);
+  const head = boundary === -1 ? html : html.slice(0, boundary);
+  const tail = boundary === -1 ? '' : html.slice(boundary);
+  if (head.trim().length === 0 || setsOutermostFontFamily(head)) {
+    return html;
+  }
+  return `${FONT_MARKER_OPEN}<div style="${draftFontStyle()}">${head}</div>${FONT_MARKER_CLOSE}${tail}`;
+}
+
 function messageBodyContainer(body: unknown): Record<string, unknown> | undefined {
   if (!body || typeof body !== 'object' || Array.isArray(body)) {
     return undefined;
@@ -557,6 +639,62 @@ function applySignature(
   bodyContainer.content = insertSignatureBlock(htmlContent, signatureHtml);
   container.body = bodyContainer;
   return { body };
+}
+
+/**
+ * Wraps the caller's HTML in Outlook's native compose font, so a draft does not
+ * render in Times New Roman beside a styled signature.
+ *
+ * Runs after applySignature and is independent of it: the wrapper is applied
+ * whether or not a signature exists, and wrapHtmlInDraftFont stops at the
+ * signature marker, so the signature always stays outside the wrapper with its
+ * own styling. A plain-text body is left alone, except that one applySignature
+ * already upgraded to HTML is HTML by now and gets wrapped like any other.
+ *
+ * On reply and forward tools the `comment` is the caller's text only (Graph
+ * adds the quoted original below it, after this runs). A body that already
+ * carries quoted history is split at it, and the history is never wrapped.
+ *
+ * Opt out per call with `font: 'none'`, or globally with
+ * MS365_MCP_DISABLE_DRAFT_FONT=true.
+ */
+function applyDraftFont(toolName: string, body: unknown, params: Record<string, unknown>): unknown {
+  if (!SIGNATURE_HTML_TOOLS.has(toolName)) {
+    return body;
+  }
+  if (process.env.MS365_MCP_DISABLE_DRAFT_FONT === 'true' || params.font === 'none') {
+    return body;
+  }
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    return body;
+  }
+  const payload = body as Record<string, unknown>;
+  let changed = false;
+
+  if (COMMENT_IS_HTML_TOOLS.has(toolName) && typeof payload.comment === 'string') {
+    const wrappedComment = wrapHtmlInDraftFont(payload.comment);
+    changed = changed || wrappedComment !== payload.comment;
+    payload.comment = wrappedComment;
+  }
+
+  const messageBody = messageBodyContainer(payload)?.body;
+  if (messageBody && typeof messageBody === 'object' && !Array.isArray(messageBody)) {
+    const messageBodyRecord = messageBody as Record<string, unknown>;
+    if (
+      typeof messageBodyRecord.contentType === 'string' &&
+      messageBodyRecord.contentType.toLowerCase() === 'html' &&
+      typeof messageBodyRecord.content === 'string'
+    ) {
+      const wrappedContent = wrapHtmlInDraftFont(messageBodyRecord.content);
+      changed = changed || wrappedContent !== messageBodyRecord.content;
+      messageBodyRecord.content = wrappedContent;
+    }
+  }
+
+  if (changed) {
+    logger.info(`Applied native draft font wrapper to ${toolName} body`);
+  }
+  return payload;
 }
 
 type TextContent = {
@@ -801,6 +939,7 @@ async function executeGraphTool(
           'timezone',
           'expandExtendedProperties',
           'signature',
+          'font',
         ].includes(paramName)
       ) {
         continue;
@@ -925,6 +1064,7 @@ async function executeGraphTool(
       await resolveActiveMailboxAddress(tool.alias, params, upn, authManager)
     );
     body = signatureResult.body;
+    body = applyDraftFont(tool.alias, body, params);
 
     const threadingWarning = replySubjectWarning(tool.alias, body);
     if (threadingWarning?.severity === 'send') {
@@ -1319,6 +1459,17 @@ export function registerGraphTools(
           "Whether to append a configured email signature. 'auto' (default) appends one if " +
             "config/signatures/<address>.json has a matching variant; 'none' skips it entirely, " +
             'even if one is configured.'
+        );
+      paramSchema['font'] = z
+        .enum(['auto', 'none'])
+        .optional()
+        .describe(
+          "Whether to wrap an HTML body in Outlook's native compose font (Aptos 12pt by default). " +
+            "'auto' (default) wraps your body in a font-family/font-size div so the draft does not " +
+            'render in Times New Roman; the signature stays outside it and keeps its own styling. ' +
+            "Skipped for plain-text bodies and when your body's outermost element already sets " +
+            "font-family. 'none' skips it. Defaults can be changed server-side with " +
+            'MS365_MCP_DRAFT_FONT_FAMILY and MS365_MCP_DRAFT_FONT_SIZE.'
         );
     }
 
