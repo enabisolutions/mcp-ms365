@@ -137,6 +137,14 @@ describe('graph-tools', () => {
     mockEndpoints.length = 0;
     mockEndpointsJson = [];
     vi.clearAllMocks();
+    // The draft font wrapper is on by default. Suites that assert exact message
+    // bodies are about other behaviour, so they run with it off; the
+    // 'draft font wrapper' suite re-enables it.
+    process.env.MS365_MCP_DISABLE_DRAFT_FONT = 'true';
+  });
+
+  afterEach(() => {
+    delete process.env.MS365_MCP_DISABLE_DRAFT_FONT;
   });
 
   // ---- 1. $count advanced query mode ----
@@ -2062,6 +2070,444 @@ describe('graph-tools', () => {
 
       const registeredSchema = server.tools.get('list-mail-messages')!.schema;
       expect(registeredSchema.signature).toBeUndefined();
+    });
+  });
+
+  describe('draft font wrapper', () => {
+    const ORIGINAL_ENV = { ...process.env };
+    let tmpDir: string;
+
+    const FONT_STYLE =
+      "font-family: Aptos, 'Aptos Display', Calibri, Helvetica, Arial, sans-serif; font-size: 12pt;";
+    const wrapped = (inner: string, style = FONT_STYLE) =>
+      `<!--ms365-font--><div style="${style}">${inner}</div><!--/ms365-font-->`;
+    const NEW_SIG = '<!--ms365-signature--><p>New sig</p><!--/ms365-signature-->';
+    const REPLY_SIG = '<!--ms365-signature--><p>Reply sig</p><!--/ms365-signature-->';
+
+    beforeEach(() => {
+      // The font wrapper is on by default; the outer beforeEach disables it for
+      // the older suites that assert exact bodies, so turn it back on here.
+      delete process.env.MS365_MCP_DISABLE_DRAFT_FONT;
+      delete process.env.MS365_MCP_DRAFT_FONT_FAMILY;
+      delete process.env.MS365_MCP_DRAFT_FONT_SIZE;
+      tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ms365-font-'));
+      process.env.MS365_MCP_SIGNATURES_DIR = tmpDir;
+      process.env.MS365_MCP_EXPECTED_USERNAME = 'daniel@enabi.io';
+    });
+
+    afterEach(() => {
+      process.env = { ...ORIGINAL_ENV };
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    });
+
+    function writeSignature() {
+      fs.writeFileSync(
+        path.join(tmpDir, 'daniel@enabi.io.json'),
+        JSON.stringify({ new: '<p>New sig</p>', reply: '<p>Reply sig</p>' })
+      );
+    }
+
+    const FIXTURES: Record<
+      string,
+      { method: 'post'; path: string; pattern: string; scopes: string[]; params: any[] }
+    > = {
+      'send-mail': {
+        method: 'post',
+        path: '/me/sendMail',
+        pattern: '/me/sendMail',
+        scopes: ['Mail.Send'],
+        params: [{ name: 'body', type: 'Body', schema: z.any() }],
+      },
+      'create-draft-email': {
+        method: 'post',
+        path: '/me/messages',
+        pattern: '/me/messages',
+        scopes: ['Mail.ReadWrite'],
+        params: [{ name: 'body', type: 'Body', schema: z.any() }],
+      },
+      'create-reply-draft': {
+        method: 'post',
+        path: '/me/messages/:messageId/createReply',
+        pattern: '/me/messages/{message-id}/createReply',
+        scopes: ['Mail.ReadWrite'],
+        params: [
+          { name: 'messageId', type: 'Path', schema: z.string() },
+          { name: 'body', type: 'Body', schema: z.any() },
+        ],
+      },
+      'create-shared-mailbox-draft': {
+        method: 'post',
+        path: '/users/:userId/messages',
+        pattern: '/users/{user-id}/messages',
+        scopes: ['Mail.ReadWrite.Shared'],
+        params: [
+          { name: 'userId', type: 'Path', schema: z.string() },
+          { name: 'body', type: 'Body', schema: z.any() },
+        ],
+      },
+    };
+
+    /** Registers one mail tool, calls it, and returns the JSON body sent to Graph. */
+    async function callTool(
+      alias: keyof typeof FIXTURES,
+      args: Record<string, unknown>
+    ): Promise<Record<string, unknown>> {
+      const fx = FIXTURES[alias];
+      mockEndpoints.push({
+        method: fx.method,
+        path: fx.path,
+        alias,
+        description: `${fx.method.toUpperCase()} ${fx.path}`,
+        requestFormat: 'json' as const,
+        parameters: fx.params,
+        response: z.any(),
+      });
+      mockEndpointsJson = [
+        { pathPattern: fx.pattern, method: fx.method, toolName: alias, scopes: fx.scopes },
+      ];
+      const graphClient = createMockGraphClient([{ content: [{ type: 'text', text: '{}' }] }]);
+      const server = createMockServer();
+      const { registerGraphTools } = await loadModule();
+      registerGraphTools(server as any, graphClient as any);
+      await server.tools.get(alias)!.handler(args);
+      const [, options] = graphClient.graphRequest.mock.calls[0];
+      return JSON.parse(options.body as string) as Record<string, unknown>;
+    }
+
+    const messageBodyOf = (sent: Record<string, unknown>) =>
+      ((sent.message ?? sent) as Record<string, any>).body as Record<string, unknown>;
+
+    describe('wrapHtmlInDraftFont', () => {
+      it('wraps plain html in the marker-delimited native font div', async () => {
+        const { wrapHtmlInDraftFont } = await loadModule();
+        expect(wrapHtmlInDraftFont('<p>Hej</p>')).toBe(wrapped('<p>Hej</p>'));
+      });
+
+      it('is idempotent: a second pass over its own output changes nothing', async () => {
+        const { wrapHtmlInDraftFont } = await loadModule();
+        const once = wrapHtmlInDraftFont('<p>Hej</p>');
+        expect(wrapHtmlInDraftFont(once)).toBe(once);
+      });
+
+      it('does not wrap an already marker-wrapped body even when other content follows', async () => {
+        const { wrapHtmlInDraftFont } = await loadModule();
+        const input = `${wrapped('<p>Hej</p>')}<p>tail</p>`;
+        expect(wrapHtmlInDraftFont(input)).toBe(input);
+      });
+
+      it('leaves a body alone when its outermost element sets font-family', async () => {
+        const { wrapHtmlInDraftFont } = await loadModule();
+        const inputs = [
+          '<div style="font-family: Arial, sans-serif">Hej</div>',
+          '  <p style="color:red; FONT-FAMILY: Verdana">Hej</p>',
+          "<span style='font-family:Georgia'>Hej</span>",
+        ];
+        for (const input of inputs) {
+          expect(wrapHtmlInDraftFont(input)).toBe(input);
+        }
+      });
+
+      it('still wraps when only a nested element sets font-family', async () => {
+        const { wrapHtmlInDraftFont } = await loadModule();
+        const input = '<div><span style="font-family: Arial">Hej</span></div>';
+        expect(wrapHtmlInDraftFont(input)).toBe(wrapped(input));
+      });
+
+      it('does not wrap an empty or whitespace-only body', async () => {
+        const { wrapHtmlInDraftFont } = await loadModule();
+        expect(wrapHtmlInDraftFont('')).toBe('');
+        expect(wrapHtmlInDraftFont('  \n ')).toBe('  \n ');
+      });
+
+      it('wraps only the part above an existing signature block', async () => {
+        const { wrapHtmlInDraftFont } = await loadModule();
+        expect(wrapHtmlInDraftFont(`<p>Hej</p>${NEW_SIG}`)).toBe(
+          `${wrapped('<p>Hej</p>')}${NEW_SIG}`
+        );
+      });
+
+      it('wraps only the part above Outlook quoted history', async () => {
+        const { wrapHtmlInDraftFont } = await loadModule();
+        const quoted =
+          '<div id="appendonsend"></div><hr style="display:inline-block;width:98%" tabindex="-1">' +
+          '<div id="divRplyFwdMsg"><b>From:</b> Kund</div><p>Original</p>';
+        expect(wrapHtmlInDraftFont(`<p>Svar</p>${quoted}`)).toBe(
+          `${wrapped('<p>Svar</p>')}${quoted}`
+        );
+      });
+
+      it('wraps nothing when the body starts with quoted history', async () => {
+        const { wrapHtmlInDraftFont } = await loadModule();
+        const input = '<div id="appendonsend"></div><hr tabindex="-1"><p>Original</p>';
+        expect(wrapHtmlInDraftFont(input)).toBe(input);
+      });
+    });
+
+    describe('new-message tools', () => {
+      it('wraps an html Message.body in the native font div', async () => {
+        const sent = await callTool('send-mail', {
+          body: {
+            message: { subject: 'Hej', body: { contentType: 'html', content: '<p>Body text</p>' } },
+          },
+        });
+        expect(messageBodyOf(sent).content).toBe(wrapped('<p>Body text</p>'));
+        expect(messageBodyOf(sent).contentType).toBe('html');
+      });
+
+      it("treats contentType 'HTML' as html", async () => {
+        const sent = await callTool('create-draft-email', {
+          body: { subject: 'Hej', body: { contentType: 'HTML', content: '<p>Body text</p>' } },
+        });
+        expect(messageBodyOf(sent).content).toBe(wrapped('<p>Body text</p>'));
+      });
+
+      it('wraps a shared-mailbox draft body too', async () => {
+        const sent = await callTool('create-shared-mailbox-draft', {
+          userId: 'support@enabi.io',
+          body: { subject: 'Hej', body: { contentType: 'html', content: '<p>Body text</p>' } },
+        });
+        expect(messageBodyOf(sent).content).toBe(wrapped('<p>Body text</p>'));
+      });
+
+      it('wraps even when no signature is configured for the address', async () => {
+        // tmpDir is empty: no signature file, so applySignature returns early.
+        const sent = await callTool('create-draft-email', {
+          body: { subject: 'Hej', body: { contentType: 'html', content: '<p>Body text</p>' } },
+        });
+        expect(messageBodyOf(sent).content).toBe(wrapped('<p>Body text</p>'));
+      });
+
+      it('leaves a text body untouched when no signature upgrades it to html', async () => {
+        const sent = await callTool('create-draft-email', {
+          signature: 'none',
+          body: { subject: 'Hej', body: { contentType: 'text', content: 'Rad ett\n\nRad två' } },
+        });
+        expect(messageBodyOf(sent)).toEqual({ contentType: 'text', content: 'Rad ett\n\nRad två' });
+      });
+
+      it('wraps a text body that the signature step upgraded to html', async () => {
+        writeSignature();
+        const sent = await callTool('create-draft-email', {
+          body: { subject: 'Hej', body: { contentType: 'text', content: 'Rad ett\n\nRad två' } },
+        });
+        expect(messageBodyOf(sent).contentType).toBe('html');
+        expect(messageBodyOf(sent).content).toBe(
+          `${wrapped('<p>Rad ett</p><p>Rad två</p>')}${NEW_SIG}`
+        );
+      });
+
+      it('keeps the signature outside the wrapper, with its own markup untouched', async () => {
+        writeSignature();
+        const sent = await callTool('send-mail', {
+          body: {
+            message: { subject: 'Hej', body: { contentType: 'html', content: '<p>Body text</p>' } },
+          },
+        });
+        expect(messageBodyOf(sent).content).toBe(`${wrapped('<p>Body text</p>')}${NEW_SIG}`);
+      });
+
+      it('does not double-wrap or double-sign a body that went through a previous pass', async () => {
+        writeSignature();
+        const previous = `${wrapped('<p>Body text</p>')}${NEW_SIG}`;
+        const sent = await callTool('create-draft-email', {
+          body: { subject: 'Hej', body: { contentType: 'html', content: previous } },
+        });
+        expect(messageBodyOf(sent).content).toBe(previous);
+      });
+
+      it('respects a caller-set font-family on the outermost element', async () => {
+        const content = '<div style="font-family: Arial">Body text</div>';
+        const sent = await callTool('create-draft-email', {
+          signature: 'none',
+          body: { subject: 'Hej', body: { contentType: 'html', content } },
+        });
+        expect(messageBodyOf(sent).content).toBe(content);
+      });
+
+      it("opts out with font: 'none' and does not leak the param into the Graph body", async () => {
+        const sent = await callTool('send-mail', {
+          font: 'none',
+          signature: 'none',
+          body: {
+            message: { subject: 'Hej', body: { contentType: 'html', content: '<p>Body text</p>' } },
+          },
+        });
+        expect(messageBodyOf(sent).content).toBe('<p>Body text</p>');
+        expect(JSON.stringify(sent)).not.toContain('"font"');
+      });
+
+      it("font: 'none' leaves the signature in place", async () => {
+        writeSignature();
+        const sent = await callTool('send-mail', {
+          font: 'none',
+          body: {
+            message: { subject: 'Hej', body: { contentType: 'html', content: '<p>Body text</p>' } },
+          },
+        });
+        expect(messageBodyOf(sent).content).toBe(`<p>Body text</p>${NEW_SIG}`);
+      });
+
+      it("signature: 'none' still wraps the font", async () => {
+        writeSignature();
+        const sent = await callTool('send-mail', {
+          signature: 'none',
+          body: {
+            message: { subject: 'Hej', body: { contentType: 'html', content: '<p>Body text</p>' } },
+          },
+        });
+        expect(messageBodyOf(sent).content).toBe(wrapped('<p>Body text</p>'));
+      });
+    });
+
+    describe('reply and forward drafts', () => {
+      it('wraps the caller comment, which Graph places above the quoted original', async () => {
+        const sent = await callTool('create-reply-draft', {
+          messageId: 'MSG123',
+          signature: 'none',
+          body: { comment: '<p>Tack</p>' },
+        });
+        expect(sent.comment).toBe(wrapped('<p>Tack</p>'));
+      });
+
+      it('wraps a plain-text comment once it has been normalised to html paragraphs', async () => {
+        const sent = await callTool('create-reply-draft', {
+          messageId: 'MSG123',
+          signature: 'none',
+          body: { comment: 'Rad ett\n\nRad två' },
+        });
+        expect(sent.comment).toBe(wrapped('<p>Rad ett</p><p>Rad två</p>'));
+      });
+
+      it('keeps the reply signature outside the wrapper', async () => {
+        writeSignature();
+        const sent = await callTool('create-reply-draft', {
+          messageId: 'MSG123',
+          body: { comment: '<p>Tack</p>' },
+        });
+        expect(sent.comment).toBe(`${wrapped('<p>Tack</p>')}${REPLY_SIG}`);
+      });
+
+      it('wraps only the new part when the caller supplies a body that already holds quoted history', async () => {
+        const quoted =
+          '<div id="appendonsend"></div><hr style="display:inline-block;width:98%" tabindex="-1">' +
+          '<div id="divRplyFwdMsg"><b>From:</b> Kund</div><p>Original</p>';
+        const sent = await callTool('create-reply-draft', {
+          messageId: 'MSG123',
+          signature: 'none',
+          body: {
+            message: { body: { contentType: 'html', content: `<p>Svar</p>${quoted}` } },
+          },
+        });
+        expect(messageBodyOf(sent).content).toBe(`${wrapped('<p>Svar</p>')}${quoted}`);
+      });
+
+      it('wraps only the new part when quoted history is inside the comment', async () => {
+        const quoted =
+          '<div id="appendonsend"></div><hr style="display:inline-block;width:98%" tabindex="-1">' +
+          '<div id="divRplyFwdMsg"><b>From:</b> Kund</div><p>Original</p>';
+        const sent = await callTool('create-reply-draft', {
+          messageId: 'MSG123',
+          signature: 'none',
+          body: { comment: `<p>Svar</p>${quoted}` },
+        });
+        expect(sent.comment).toBe(`${wrapped('<p>Svar</p>')}${quoted}`);
+      });
+
+      it("opts out with font: 'none'", async () => {
+        const sent = await callTool('create-reply-draft', {
+          messageId: 'MSG123',
+          font: 'none',
+          signature: 'none',
+          body: { comment: '<p>Tack</p>' },
+        });
+        expect(sent.comment).toBe('<p>Tack</p>');
+      });
+    });
+
+    describe('configuration', () => {
+      it('honours MS365_MCP_DRAFT_FONT_FAMILY and MS365_MCP_DRAFT_FONT_SIZE', async () => {
+        process.env.MS365_MCP_DRAFT_FONT_FAMILY = "Calibri, 'Segoe UI', sans-serif";
+        process.env.MS365_MCP_DRAFT_FONT_SIZE = '11pt';
+        const sent = await callTool('create-draft-email', {
+          signature: 'none',
+          body: { subject: 'Hej', body: { contentType: 'html', content: '<p>Hej</p>' } },
+        });
+        expect(messageBodyOf(sent).content).toBe(
+          wrapped('<p>Hej</p>', "font-family: Calibri, 'Segoe UI', sans-serif; font-size: 11pt;")
+        );
+      });
+
+      it('falls back to the defaults when an override could break out of the style attribute', async () => {
+        process.env.MS365_MCP_DRAFT_FONT_FAMILY = 'Arial"><script>alert(1)</script>';
+        process.env.MS365_MCP_DRAFT_FONT_SIZE = '12pt; color: red';
+        const sent = await callTool('create-draft-email', {
+          signature: 'none',
+          body: { subject: 'Hej', body: { contentType: 'html', content: '<p>Hej</p>' } },
+        });
+        expect(messageBodyOf(sent).content).toBe(wrapped('<p>Hej</p>'));
+      });
+
+      it('MS365_MCP_DISABLE_DRAFT_FONT=true disables the wrapper globally', async () => {
+        process.env.MS365_MCP_DISABLE_DRAFT_FONT = 'true';
+        const sent = await callTool('create-draft-email', {
+          signature: 'none',
+          body: { subject: 'Hej', body: { contentType: 'html', content: '<p>Hej</p>' } },
+        });
+        expect(messageBodyOf(sent).content).toBe('<p>Hej</p>');
+      });
+    });
+
+    describe('font parameter registration', () => {
+      async function registeredSchema(alias: string, fixture: keyof typeof FIXTURES | null) {
+        if (fixture) {
+          const fx = FIXTURES[fixture];
+          mockEndpoints.push({
+            method: fx.method,
+            path: fx.path,
+            alias,
+            description: 'x',
+            requestFormat: 'json' as const,
+            parameters: fx.params,
+            response: z.any(),
+          });
+          mockEndpointsJson = [
+            { pathPattern: fx.pattern, method: fx.method, toolName: alias, scopes: fx.scopes },
+          ];
+        } else {
+          mockEndpoints.push({
+            method: 'get' as const,
+            path: '/me/messages',
+            alias,
+            description: 'GET /me/messages',
+            requestFormat: 'json' as const,
+            parameters: [],
+            response: z.any(),
+          });
+          mockEndpointsJson = [
+            { pathPattern: '/me/messages', method: 'get', toolName: alias, scopes: ['Mail.Read'] },
+          ];
+        }
+        const server = createMockServer();
+        const { registerGraphTools } = await loadModule();
+        registerGraphTools(server as any, createMockGraphClient() as any);
+        return server.tools.get(alias)!.schema;
+      }
+
+      it('registers an optional font enum param, documented, on mail-composition tools', async () => {
+        const schema = await registeredSchema('send-mail', 'send-mail');
+        expect(schema.font).toBeDefined();
+        expect(schema.font.safeParse('auto').success).toBe(true);
+        expect(schema.font.safeParse('none').success).toBe(true);
+        expect(schema.font.safeParse(undefined).success).toBe(true);
+        expect(schema.font.safeParse('bold').success).toBe(false);
+        expect(schema.font.description).toContain('Aptos');
+        expect(schema.font.description).toContain('MS365_MCP_DRAFT_FONT_FAMILY');
+      });
+
+      it('does not register font on a tool outside the mail-composition families', async () => {
+        const schema = await registeredSchema('list-mail-messages', null);
+        expect(schema.font).toBeUndefined();
+      });
     });
   });
 
