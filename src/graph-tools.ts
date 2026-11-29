@@ -572,7 +572,7 @@ function applySignature(
     // server.tool() registration path, where the MCP SDK wraps the
     // parameter schema in z.object() and strips unrecognized keys by
     // default. It does NOT hold under registerDiscoveryTools's
-    // `execute-tool`, whose `parameters: z.record(z.any())` passes
+    // `execute-tool`, whose `parameters: z.record(z.string(), z.any())` passes
     // parameters through to executeGraphTool unvalidated — a caller there
     // could attach a `userId` to a personal-mailbox tool and trip this
     // signal on a call that isn't really shared-mailbox. loadSignatureConfig
@@ -1348,6 +1348,19 @@ async function executeGraphTool(
   }
 }
 
+/**
+ * zod 3 treated an object key declared `z.any()` / `z.unknown()` as optional.
+ * zod 4 makes it required, so a call that omits `body` (every DELETE, and any
+ * POST without a payload) would be rejected by the MCP SDK's input validation
+ * and advertised as required in `tools/list`. The generated client declares
+ * every Body param as a bare `z.any()`, so restore the optional-key contract
+ * here, where all endpoint params are registered.
+ */
+function keepAnyKeyOptional(schema: z.ZodTypeAny): z.ZodTypeAny {
+  const type = (schema as { def?: { type?: string } }).def?.type;
+  return type === 'any' || type === 'unknown' ? schema.optional() : schema;
+}
+
 export function registerGraphTools(
   server: McpServer,
   graphClient: GraphClient,
@@ -1426,7 +1439,7 @@ export function registerGraphTools(
     const paramSchema: Record<string, z.ZodTypeAny> = {};
     if (tool.parameters && tool.parameters.length > 0) {
       for (const param of tool.parameters) {
-        paramSchema[param.name] = param.schema || z.any();
+        paramSchema[param.name] = keepAnyKeyOptional(param.schema || z.any());
       }
     }
 
@@ -1969,7 +1982,7 @@ export function registerDiscoveryTools(
     {
       tool_name: z.string().describe('Name of the tool to execute (e.g., "list-mail-messages")'),
       parameters: z
-        .record(z.any())
+        .record(z.string(), z.any())
         .describe(
           'Parameters shaped per get-tool-schema. Path/query/header params go at the top level; request bodies go under "body".'
         )

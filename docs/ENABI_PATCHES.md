@@ -167,6 +167,31 @@ letters, digits, spaces and `, ' - _ .`, and a size must be a number followed by
 default is used. The consumer-side rule lives in
 `agent-gtm-petter/docs/integrations/m365-outlook-drafts.md`.
 
+## Dependency majors Enabi carries ahead of upstream
+
+Two security advisories (GHSA-mrhx-c7xc-m3w5 for zod, GHSA-xcx6-jx8p-x3h5 for
+msal-node) have no fix inside the major lines upstream still uses, so the fork
+runs newer majors. After an upstream sync, re-check the following; a merge that
+restores the old form silently breaks something.
+
+- **zod 4** (`zod ^4.6.7`; zod 3.25.76 is the last 3.x and is affected).
+  - `src/lib/tool-schema.ts` reads `def.type` and calls `z.toJSONSchema`. The
+    zod 3 form (`_def.typeName`, `zodToJsonSchema`) must not come back, and
+    `zod-to-json-schema` is no longer a direct dependency (the MCP SDK still
+    pulls it in for itself).
+  - `src/graph-tools.ts` `keepAnyKeyOptional`: the generated client declares
+    every Body param as a bare `z.any()`. zod 3 treated that key as optional;
+    zod 4 requires it, so any call without `body` (every DELETE) was rejected
+    by the SDK's input validation and `body` was advertised as required in
+    `tools/list`. The wrapper restores the old contract. Covered by
+    `test/tool-schema.test.ts`.
+  - `execute-tool` declares `parameters` as `z.record(z.string(), z.any())`;
+    zod 4 no longer accepts the single-argument form.
+- **@azure/msal-node 7** (`^7.2.3`) and **@azure/identity** (`^4.14.1`, optional,
+  Key Vault only). msal-node 7 needs Node 20 or newer, so `engines.node` is
+  `>=20`. Enabi code uses none of the options removed in 6.x and 7.x
+  (`loopbackClient`, `ILoopbackClient`, `responseMode`).
+
 ## Invariants the upstream-sync review must verify
 
 1. `src/endpoints.json` contains **exactly** the 75 toolNames listed in `docs/CAPABILITY_BASELINE.json` under `tools` (minus the 6 auth tools).

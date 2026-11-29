@@ -1,6 +1,7 @@
-import { describe, expect, it } from 'vitest';
-import { buildToolsRegistry } from '../src/graph-tools.js';
-import { describeToolSchema } from '../src/lib/tool-schema.js';
+import { describe, expect, it, vi } from 'vitest';
+import { z } from 'zod';
+import { buildToolsRegistry, registerGraphTools } from '../src/graph-tools.js';
+import { describeToolSchema, describeUtilityToolSchema } from '../src/lib/tool-schema.js';
 
 const registry = buildToolsRegistry(false, true);
 
@@ -46,5 +47,61 @@ describe('describeToolSchema', () => {
     if (!entry) return;
     const s = describeToolSchema(entry.tool, entry.config?.llmTip);
     expect(s.llmTip).toBeTruthy();
+  });
+});
+
+describe('describeToolSchema optionality', () => {
+  it('reports an optional query parameter as not required, with a typed JSON Schema', () => {
+    const top = schemaFor('list-mail-messages').parameters.find((p) => p.name === 'top');
+    expect(top).toBeDefined();
+    expect(top!.required).toBe(false);
+    expect(top!.schema).toHaveProperty('type');
+    expect(top!.schema).not.toHaveProperty('$schema');
+  });
+});
+
+describe('describeUtilityToolSchema', () => {
+  const utility = {
+    name: 'demo',
+    method: 'GET',
+    path: '/demo',
+    description: 'demo utility',
+    buildSchema: () => ({
+      needed: z.string().describe('a required thing'),
+      maybe: z.string().describe('an optional thing').optional(),
+      fallback: z.boolean().default(false),
+    }),
+  };
+
+  it('unwraps optional and default wrappers, keeping the inner description', () => {
+    const { parameters } = describeUtilityToolSchema(utility, undefined);
+    const byName = Object.fromEntries(parameters.map((p) => [p.name, p]));
+    expect(byName.needed.required).toBe(true);
+    expect(byName.maybe.required).toBe(false);
+    expect(byName.fallback.required).toBe(false);
+    // zod 4 leaves a described-then-optional wrapper without its own description
+    expect(byName.maybe.description).toBe('an optional thing');
+    expect(byName.maybe.schema).toMatchObject({ type: 'string', description: 'an optional thing' });
+    expect(byName.fallback.schema).toMatchObject({ type: 'boolean' });
+  });
+});
+
+describe('registered tool input schemas', () => {
+  const calls: Array<[string, string, Record<string, z.ZodTypeAny>]> = [];
+  const server = {
+    tool: (name: string, description: string, shape: Record<string, z.ZodTypeAny>) => {
+      calls.push([name, description, shape]);
+    },
+  };
+  registerGraphTools(server as never, { graphRequest: vi.fn() } as never);
+
+  it('leaves the generated z.any() body param optional (zod 4 requires bare any keys)', () => {
+    const withBody = calls.filter(([, , shape]) => 'body' in shape);
+    expect(withBody.length).toBeGreaterThan(0);
+    for (const [name, , shape] of withBody) {
+      expect(shape.body.safeParse(undefined).success, `${name} body`).toBe(true);
+      expect(z.object({ body: shape.body }).safeParse({}).success, `${name} body key`).toBe(true);
+      expect(z.toJSONSchema(z.object(shape), { io: 'input' }).required ?? []).not.toContain('body');
+    }
   });
 });
