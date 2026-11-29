@@ -25,6 +25,19 @@ const endpoints: Endpoint[] = JSON.parse(
   readFileSync(path.join(__dirname, '..', 'src', 'endpoints.json'), 'utf8')
 );
 
+describe('event update tool descriptions', () => {
+  it.each(['update-calendar-event', 'update-specific-calendar-event'])(
+    '%s warns that patching the body of a Teams event detaches the meeting and names preserveTeams',
+    (toolName) => {
+      const tip = (endpoints.find((e) => e.toolName === toolName) as { llmTip?: string }).llmTip;
+      expect(tip).toBeDefined();
+      expect(tip).toMatch(/Teams/);
+      expect(tip).toMatch(/detach/i);
+      expect(tip).toContain('preserveTeams');
+    }
+  );
+});
+
 describe('endpoints.json validation', () => {
   it('should not have endpoints with both scopes and workScopes', () => {
     const violations = endpoints.filter((e) => e.scopes && e.workScopes);
