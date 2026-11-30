@@ -1,16 +1,29 @@
 import { z } from 'zod';
-import { zodToJsonSchema } from 'zod-to-json-schema';
 import type { api } from '../generated/client.js';
 
 type ToolEndpoint = (typeof api.endpoints)[number];
 
 function unwrapOptional(schema: z.ZodTypeAny): { inner: z.ZodTypeAny; optional: boolean } {
-  const def = (schema as { _def?: { typeName?: string; innerType?: z.ZodTypeAny } })._def;
-  const typeName = def?.typeName;
-  if (typeName === 'ZodOptional' || typeName === 'ZodDefault' || typeName === 'ZodNullable') {
-    return { inner: def!.innerType!, optional: true };
+  const def = (schema as { def?: { type?: string; innerType?: z.ZodTypeAny } }).def;
+  if (def?.type === 'optional' || def?.type === 'default' || def?.type === 'nullable') {
+    return { inner: def.innerType!, optional: true };
   }
   return { inner: schema, optional: false };
+}
+
+/**
+ * JSON Schema for one parameter, in the shape a caller sends it (`io: 'input'`).
+ * `unrepresentable: 'any'` keeps a stray transform or date from throwing; it
+ * degrades to `{}` instead, which is what `z.any()` already produces.
+ */
+function toParamJsonSchema(schema: z.ZodTypeAny): Record<string, unknown> {
+  const { $schema: _s, ...rest } = z.toJSONSchema(schema, {
+    target: 'draft-7',
+    io: 'input',
+    unrepresentable: 'any',
+    reused: 'inline',
+  }) as Record<string, unknown>;
+  return rest;
 }
 
 /**
@@ -37,8 +50,7 @@ export function describeToolSchema(
   const params = (tool.parameters ?? []).map((p) => {
     const { inner, optional } = unwrapOptional(p.schema as z.ZodTypeAny);
     const isPath = p.type === 'Path';
-    const jsonSchema = zodToJsonSchema(inner, { target: 'jsonSchema7', $refStrategy: 'none' });
-    const { $schema: _s, ...schema } = jsonSchema as Record<string, unknown>;
+    const schema = toParamJsonSchema(inner);
     return {
       name: p.name,
       in: p.type as 'Path' | 'Query' | 'Body' | 'Header',
@@ -87,13 +99,14 @@ export function describeUtilityToolSchema<C>(
   const schemaMap = utility.buildSchema(ctx);
   const params = Object.entries(schemaMap).map(([name, zodSchema]) => {
     const { inner, optional } = unwrapOptional(zodSchema);
-    const jsonSchema = zodToJsonSchema(inner, { target: 'jsonSchema7', $refStrategy: 'none' });
-    const { $schema: _s, ...schema } = jsonSchema as Record<string, unknown>;
+    const schema = toParamJsonSchema(inner);
     return {
       name,
       in: 'Query' as const,
       required: !optional,
-      description: zodSchema.description,
+      // zod 4 keeps `.describe()` on the schema it was called on, so
+      // `.describe(..).optional()` leaves the wrapper without a description.
+      description: zodSchema.description ?? inner.description,
       schema,
     };
   });

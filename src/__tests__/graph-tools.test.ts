@@ -4,6 +4,15 @@ import fs from 'fs';
 import path from 'path';
 import os from 'os';
 
+// zod 4 keeps `.describe()` on the schema it was called on, so
+// `.describe(..).optional()` leaves the optional wrapper without a description.
+// Read the description the way an MCP client sees it: from the JSON Schema.
+function descriptionOf(schema: z.ZodTypeAny): string | undefined {
+  return (
+    z.toJSONSchema(schema, { io: 'input', unrepresentable: 'any' }) as { description?: string }
+  ).description;
+}
+
 /**
  * We test executeGraphTool logic by importing it indirectly through registerGraphTools.
  * Strategy: mock GraphClient, create a real McpServer, register tools, then invoke them.
@@ -280,27 +289,27 @@ describe('graph-tools', () => {
 
       // $filter override
       expect(schema['filter']).toBeDefined();
-      expect(schema['filter'].description).toContain('OData filter expression');
-      expect(schema['filter'].description).toContain('$count=true');
+      expect(descriptionOf(schema['filter'])).toContain('OData filter expression');
+      expect(descriptionOf(schema['filter'])).toContain('$count=true');
 
       // $search override
       expect(schema['search']).toBeDefined();
-      expect(schema['search'].description).toContain('KQL search query');
+      expect(descriptionOf(schema['search'])).toContain('KQL search query');
 
       // $select override
       expect(schema['select']).toBeDefined();
-      expect(schema['select'].description).toContain('Comma-separated fields');
+      expect(descriptionOf(schema['select'])).toContain('Comma-separated fields');
 
       // $orderby override
       expect(schema['orderby']).toBeDefined();
-      expect(schema['orderby'].description).toContain('Sort expression');
+      expect(descriptionOf(schema['orderby'])).toContain('Sort expression');
 
       // $count override
       expect(schema['count']).toBeDefined();
-      expect(schema['count'].description).toContain('advanced query mode');
+      expect(descriptionOf(schema['count'])).toContain('advanced query mode');
 
-      expect(schema['top'].description).toContain('Start small');
-      expect(schema['top'].description).toContain('$select');
+      expect(descriptionOf(schema['top'])).toContain('Start small');
+      expect(descriptionOf(schema['top'])).toContain('$select');
     });
   });
 
@@ -505,7 +514,7 @@ describe('graph-tools', () => {
 
       // Verify timezone parameter was added to schema
       expect(tool!.schema['timezone']).toBeDefined();
-      expect(tool!.schema['timezone'].description).toContain('IANA timezone');
+      expect(descriptionOf(tool!.schema['timezone'])).toContain('IANA timezone');
 
       await tool!.handler({ timezone: 'Europe/Brussels' });
 
