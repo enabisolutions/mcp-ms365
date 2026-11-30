@@ -11,6 +11,7 @@ import AuthManager, {
 } from './auth.js';
 import { api } from './generated/client.js';
 import { z } from 'zod';
+import { decode as toonDecode } from '@toon-format/toon';
 import { readFileSync } from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
@@ -105,6 +106,440 @@ function applyCreateEventDefaults(toolName: string, body: unknown): unknown {
 }
 
 /**
+ * Tools that PATCH an existing event. Patching `body` on one of these detaches a
+ * Teams meeting (verified live 2026-11-29): Exchange tracks the meeting through
+ * its own markup in the body, so a new body without that markup leaves the event
+ * with isOnlineMeeting=false and onlineMeeting=null, and attendees get an update
+ * with no working Teams link.
+ */
+const UPDATE_EVENT_TOOLS = new Set(['update-calendar-event', 'update-specific-calendar-event']);
+
+const EVENT_PRE_READ_SELECT = '$select=isOnlineMeeting,onlineMeeting,onlineMeetingProvider,body';
+const EVENT_READ_BACK_SELECT = '$select=isOnlineMeeting,onlineMeeting';
+
+const HTML_VOID_ELEMENTS = new Set([
+  'area',
+  'base',
+  'br',
+  'col',
+  'embed',
+  'hr',
+  'img',
+  'input',
+  'link',
+  'meta',
+  'source',
+  'track',
+  'wbr',
+]);
+
+// Matches a comment (no capture groups set) or a start/end tag. Quoted attribute
+// values may contain ">". The alternatives start with disjoint characters, so
+// there is no catastrophic backtracking on an unterminated tag.
+function htmlTagPattern(): RegExp {
+  return /<!--[\s\S]*?-->|<(\/?)([a-zA-Z][a-zA-Z0-9:-]*)((?:"[^"]*"|'[^']*'|[^'">])*)>/g;
+}
+
+interface HtmlElement {
+  name: string;
+  openStart: number;
+  openEnd: number;
+  closeStart?: number;
+  closeEnd?: number;
+}
+
+/**
+ * Minimal tolerant element scanner: enough to find where an element starts and
+ * ends. Not an HTML parser. An element that is never explicitly closed keeps no
+ * closeStart/closeEnd.
+ */
+function scanHtmlElements(html: string): HtmlElement[] {
+  const elements: HtmlElement[] = [];
+  const stack: HtmlElement[] = [];
+  const pattern = htmlTagPattern();
+  let match: RegExpExecArray | null;
+  while ((match = pattern.exec(html)) !== null) {
+    if (match[2] === undefined) continue; // comment
+    const name = match[2].toLowerCase();
+    if (match[1] === '/') {
+      for (let i = stack.length - 1; i >= 0; i--) {
+        if (stack[i].name === name) {
+          stack[i].closeStart = match.index;
+          stack[i].closeEnd = match.index + match[0].length;
+          stack.length = i;
+          break;
+        }
+      }
+      continue;
+    }
+    const element: HtmlElement = {
+      name,
+      openStart: match.index,
+      openEnd: match.index + match[0].length,
+    };
+    elements.push(element);
+    if (!HTML_VOID_ELEMENTS.has(name) && !match[3].trimEnd().endsWith('/')) {
+      stack.push(element);
+    }
+  }
+  return elements;
+}
+
+/** True when every start tag in the fragment has a matching end tag, properly nested. */
+function isBalancedHtml(fragment: string): boolean {
+  const stack: string[] = [];
+  const pattern = htmlTagPattern();
+  let match: RegExpExecArray | null;
+  while ((match = pattern.exec(fragment)) !== null) {
+    if (match[2] === undefined) continue;
+    const name = match[2].toLowerCase();
+    if (match[1] === '/') {
+      if (stack.pop() !== name) return false;
+    } else if (!HTML_VOID_ELEMENTS.has(name) && !match[3].trimEnd().endsWith('/')) {
+      stack.push(name);
+    }
+  }
+  return stack.length === 0;
+}
+
+function escapeRegExp(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/**
+ * Every place the Teams join link appears in an HTML body: the full joinUrl
+ * (also in its `&amp;`-escaped form, since a body is HTML) and its meetup-join
+ * path. Case-insensitive because Exchange does not keep the hex case of the
+ * percent-encoding stable.
+ */
+function findTeamsLinkOccurrences(
+  html: string,
+  joinUrl: string
+): Array<{ start: number; end: number }> {
+  const needles = new Set<string>([joinUrl, joinUrl.replace(/&/g, '&amp;')]);
+  try {
+    const { pathname } = new URL(joinUrl);
+    if (pathname.startsWith('/l/meetup-join/') || pathname.startsWith('/meet/')) {
+      needles.add(pathname);
+    }
+  } catch {
+    // Not a parseable URL: the full-string needles are all there is.
+  }
+
+  const occurrences: Array<{ start: number; end: number }> = [];
+  for (const needle of needles) {
+    const pattern = new RegExp(escapeRegExp(needle), 'gi');
+    let match: RegExpExecArray | null;
+    while ((match = pattern.exec(html)) !== null) {
+      occurrences.push({ start: match.index, end: match.index + match[0].length });
+    }
+  }
+  return occurrences;
+}
+
+export function bodyContainsTeamsLink(html: string, joinUrl: string): boolean {
+  return findTeamsLinkOccurrences(html, joinUrl).length > 0;
+}
+
+/**
+ * The span of the separator line containing `separator`: the outermost element
+ * whose text is nothing but underscores (Outlook draws the line as a div around
+ * a span of underscores), or just the underscore run when it has no such
+ * wrapper.
+ */
+function separatorLineBounds(
+  html: string,
+  elements: HtmlElement[],
+  separator: { start: number; end: number }
+): { start: number; end: number } {
+  let best: { start: number; end: number } | undefined;
+  for (const el of elements) {
+    if (el.closeStart === undefined || el.closeEnd === undefined) continue;
+    if (el.openEnd > separator.start || el.closeStart < separator.end) continue;
+    const text = html
+      .slice(el.openEnd, el.closeStart)
+      .replace(/<[^>]*>/g, '')
+      .replace(/&nbsp;|\s/gi, '');
+    if (!/^_+$/.test(text)) continue;
+    if (!best || el.openStart < best.start) {
+      best = { start: el.openStart, end: el.closeEnd };
+    }
+  }
+  return best ?? separator;
+}
+
+/**
+ * Cut the Teams block out of an event's old HTML body, verbatim.
+ *
+ * Outlook writes the block between two lines of underscores, with the join text
+ * and a `System reference` anchor (href = the meetup-join URL) in between. The
+ * block runs from the separator line before the first occurrence of the join
+ * link to the separator line after the last one. Returns undefined, never a
+ * guess, when either separator is missing or when the cut would not be
+ * well-formed HTML, so the caller falls back instead of appending a mangled
+ * block.
+ *
+ * The shape is built from the description of real invites and constructed
+ * fixtures; it has not been checked against a live mailbox.
+ */
+export function extractTeamsBlock(html: string, joinUrl: string): string | undefined {
+  const occurrences = findTeamsLinkOccurrences(html, joinUrl);
+  if (occurrences.length === 0) return undefined;
+  const first = Math.min(...occurrences.map((o) => o.start));
+  const last = Math.max(...occurrences.map((o) => o.end));
+
+  const separators = [...html.matchAll(/_{20,}/g)].map((m) => ({
+    start: m.index as number,
+    end: (m.index as number) + m[0].length,
+  }));
+  const opening = [...separators].reverse().find((s) => s.end <= first);
+  const closing = separators.find((s) => s.start >= last);
+  if (!opening || !closing) return undefined;
+
+  const elements = scanHtmlElements(html);
+  const start = separatorLineBounds(html, elements, opening).start;
+  const end = separatorLineBounds(html, elements, closing).end;
+  const block = html.slice(start, end);
+  return isBalancedHtml(block) ? block : undefined;
+}
+
+function insertBeforeBodyClose(html: string, block: string): string {
+  const closeIndex = html.search(/<\/body\s*>(?![\s\S]*<\/body\s*>)/i);
+  if (closeIndex === -1) {
+    return `${html}\n${block}`;
+  }
+  return `${html.slice(0, closeIndex)}\n${block}${html.slice(closeIndex)}`;
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === 'object' && !Array.isArray(value);
+}
+
+/** Parse a Graph tool response: JSON, or TOON when the server runs with --toon. */
+function parseGraphPayload(
+  response: McpResponseLike | undefined
+): Record<string, unknown> | undefined {
+  const text = response?.content?.[0]?.text;
+  if (!text || response?.isError) return undefined;
+  try {
+    const parsed: unknown = JSON.parse(text);
+    return isPlainRecord(parsed) ? parsed : undefined;
+  } catch {
+    // Not JSON: fall through to TOON.
+  }
+  try {
+    const parsed: unknown = toonDecode(text);
+    return isPlainRecord(parsed) ? parsed : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+interface McpResponseLike {
+  content?: Array<{ text?: string }>;
+  isError?: boolean;
+}
+
+interface EventGraphReader {
+  graphRequest: (
+    path: string,
+    options: { method: string; headers?: Record<string, string>; accessToken?: string }
+  ) => Promise<McpResponseLike>;
+}
+
+interface TeamsPreservation {
+  body: unknown;
+  /** Set when the existing event is a Teams meeting: the joinUrl to compare after the PATCH. */
+  originalJoinUrl?: string;
+  action?: 'kept-existing-block' | 'link-already-in-body' | 'recreated';
+  warnings: string[];
+}
+
+function existingTeamsJoinUrl(existing: Record<string, unknown>): string | undefined {
+  if (existing.isOnlineMeeting !== true) return undefined;
+  const onlineMeeting = existing.onlineMeeting;
+  const joinUrl = isPlainRecord(onlineMeeting) ? onlineMeeting.joinUrl : undefined;
+  if (typeof joinUrl !== 'string' || joinUrl === '') return undefined;
+  const isTeams =
+    existing.onlineMeetingProvider === 'teamsForBusiness' ||
+    /^https:\/\/teams\.(microsoft|live)\.com\//i.test(joinUrl);
+  return isTeams ? joinUrl : undefined;
+}
+
+/**
+ * Keep a Teams meeting attached when the caller patches an event's `body`.
+ *
+ * Runs only when the PATCH carries `body`, the caller did not set
+ * `isOnlineMeeting: false` (they want Teams dropped) and did not pass
+ * `preserveTeams: 'none'`. It reads the event first. If the event is a Teams
+ * meeting and the new body does not already carry its join link, the existing
+ * Teams block is appended to the caller's HTML body unchanged, which keeps the
+ * same joinUrl. A text body is converted to escaped HTML so the block fits. If
+ * the block cannot be extracted, the PATCH asks for a fresh Teams meeting
+ * (`isOnlineMeeting: true` + `teamsForBusiness`) and a warning says the link
+ * changes. Either way the caller still sends a single PATCH: every body or
+ * subject PATCH on an event with attendees mails them an update.
+ *
+ * Never throws and never blocks the PATCH: a failed pre-read leaves the body as
+ * the caller wrote it and adds a warning.
+ */
+async function preserveTeamsOnEventUpdate(opts: {
+  toolName: string;
+  body: unknown;
+  params: Record<string, unknown>;
+  eventPath: string;
+  graphClient: EventGraphReader;
+  accessToken?: string;
+}): Promise<TeamsPreservation> {
+  const { toolName, params, eventPath, graphClient, accessToken } = opts;
+  const unchanged: TeamsPreservation = { body: opts.body, warnings: [] };
+
+  if (!UPDATE_EVENT_TOOLS.has(toolName) || params.preserveTeams === 'none') {
+    return unchanged;
+  }
+  if (!isPlainRecord(opts.body) || !isPlainRecord(opts.body.body)) {
+    return unchanged;
+  }
+  if (opts.body.isOnlineMeeting === false) {
+    return unchanged;
+  }
+  const callerItemBody = opts.body.body;
+  if (typeof callerItemBody.content !== 'string') {
+    return unchanged;
+  }
+
+  let existing: Record<string, unknown> | undefined;
+  try {
+    existing = parseGraphPayload(
+      await graphClient.graphRequest(`${eventPath}?${EVENT_PRE_READ_SELECT}`, {
+        method: 'GET',
+        headers: { Prefer: 'outlook.body-content-type="html"' },
+        accessToken,
+      })
+    );
+  } catch (err) {
+    logger.warn(`Teams preservation pre-read threw for ${toolName}: ${(err as Error).message}`);
+  }
+  if (!existing) {
+    return {
+      ...unchanged,
+      warnings: [
+        'Could not read the existing event before patching its body, so Teams meeting ' +
+          'preservation was skipped. If this event is a Teams meeting, the body change may have ' +
+          'detached it. Check isOnlineMeeting and onlineMeeting.joinUrl on the event.',
+      ],
+    };
+  }
+
+  const joinUrl = existingTeamsJoinUrl(existing);
+  if (!joinUrl) {
+    return unchanged;
+  }
+
+  const callerContent = callerItemBody.content;
+  if (bodyContainsTeamsLink(callerContent, joinUrl)) {
+    logger.info(`New body for ${toolName} already carries the Teams join link; leaving it alone`);
+    return { ...unchanged, originalJoinUrl: joinUrl, action: 'link-already-in-body' };
+  }
+
+  const oldItemBody = existing.body;
+  const oldHtml =
+    isPlainRecord(oldItemBody) &&
+    typeof oldItemBody.content === 'string' &&
+    String(oldItemBody.contentType).toLowerCase() === 'html'
+      ? oldItemBody.content
+      : undefined;
+  const block = oldHtml === undefined ? undefined : extractTeamsBlock(oldHtml, joinUrl);
+
+  const event: Record<string, unknown> = { ...opts.body };
+  if (block !== undefined) {
+    const callerIsHtml = String(callerItemBody.contentType).toLowerCase() === 'html';
+    const callerHtml = callerIsHtml ? callerContent : plainTextToHtml(callerContent);
+    event.body = {
+      ...callerItemBody,
+      contentType: 'html',
+      content: insertBeforeBodyClose(callerHtml, block),
+    };
+    logger.info(`Appended the existing Teams block to the new body for ${toolName}`);
+    return { body: event, originalJoinUrl: joinUrl, action: 'kept-existing-block', warnings: [] };
+  }
+
+  event.isOnlineMeeting = true;
+  if (event.onlineMeetingProvider === undefined) {
+    event.onlineMeetingProvider = 'teamsForBusiness';
+  }
+  logger.warn(`Could not extract the Teams block for ${toolName}; requesting a new Teams meeting`);
+  return {
+    body: event,
+    originalJoinUrl: joinUrl,
+    action: 'recreated',
+    warnings: [
+      'Teams link changed: the existing Teams block could not be extracted from the old body, ' +
+        "so this update sets isOnlineMeeting: true with onlineMeetingProvider 'teamsForBusiness', " +
+        'which makes Exchange create a NEW Teams meeting. Attendees who already have the old ' +
+        'link must be sent the new one.',
+    ],
+  };
+}
+
+/**
+ * After the PATCH, read the event back and report whether the Teams meeting is
+ * still attached and whether its joinUrl is unchanged. Detached is reported
+ * loudly: the attendees already received an update without a working meeting.
+ */
+async function verifyTeamsAfterEventUpdate(opts: {
+  eventPath: string;
+  graphClient: EventGraphReader;
+  accessToken?: string;
+  preservation: TeamsPreservation;
+}): Promise<{ status?: Record<string, unknown>; warnings: string[] }> {
+  const { eventPath, graphClient, accessToken, preservation } = opts;
+
+  let state: Record<string, unknown> | undefined;
+  try {
+    state = parseGraphPayload(
+      await graphClient.graphRequest(`${eventPath}?${EVENT_READ_BACK_SELECT}`, {
+        method: 'GET',
+        accessToken,
+      })
+    );
+  } catch (err) {
+    logger.warn(`Teams read-back threw: ${(err as Error).message}`);
+  }
+  if (!state) {
+    return {
+      warnings: [
+        'Could not verify the Teams meeting after the update. Read the event back with ' +
+          '$select=isOnlineMeeting,onlineMeeting and confirm onlineMeeting.joinUrl before ' +
+          'reporting this as done.',
+      ],
+    };
+  }
+
+  const onlineMeeting = state.onlineMeeting;
+  const joinUrl = isPlainRecord(onlineMeeting) ? onlineMeeting.joinUrl : undefined;
+  const attached = state.isOnlineMeeting === true && typeof joinUrl === 'string' && joinUrl !== '';
+  const joinUrlUnchanged = attached && joinUrl === preservation.originalJoinUrl;
+  const status = { attached, joinUrlUnchanged, action: preservation.action };
+
+  const warnings: string[] = [];
+  if (!attached) {
+    warnings.push(
+      'TEAMS MEETING DETACHED: after this update the event is no longer a Teams meeting ' +
+        '(isOnlineMeeting is not true or onlineMeeting has no joinUrl). Attendees received an ' +
+        'update with no working Teams link. Re-attach it by patching isOnlineMeeting: true with ' +
+        "onlineMeetingProvider 'teamsForBusiness' (this creates a NEW link), then tell the attendees."
+    );
+  } else if (!joinUrlUnchanged && preservation.action !== 'recreated') {
+    warnings.push(
+      'The Teams meeting is still attached but its joinUrl changed. Attendees who already have ' +
+        'the old link must be sent the new one.'
+    );
+  }
+  return { status, warnings };
+}
+
+/**
  * Tools whose `comment` field is inserted verbatim by Graph into an HTML
  * document (above the <hr> that precedes the quoted thread). On these,
  * plain-text newlines collapse to whitespace and the whole message renders as
@@ -143,17 +578,23 @@ function textToHtmlParagraphs(text: string): string | undefined {
     return undefined;
   }
 
-  const paragraphs = text
+  const html = plainTextToHtml(text);
+  return html === '' ? undefined : html;
+}
+
+/**
+ * Unconditional plain text to HTML: every character is treated as text, so
+ * tag-like input such as "<v2>" is escaped rather than passed through. Use this
+ * when the caller declared the content to be text; use textToHtmlParagraphs
+ * when the content might already be the caller's own markup.
+ */
+function plainTextToHtml(text: string): string {
+  return text
     .split(/(?:\r?\n){2,}/)
     .map((paragraph) => paragraph.trim())
     .filter((paragraph) => paragraph.length > 0)
-    .map((paragraph) => escapeHtmlText(paragraph).replace(/\r?\n/g, '<br />'));
-
-  if (paragraphs.length === 0) {
-    return undefined;
-  }
-
-  return paragraphs.map((paragraph) => `<p>${paragraph}</p>`).join('');
+    .map((paragraph) => `<p>${escapeHtmlText(paragraph).replace(/\r?\n/g, '<br />')}</p>`)
+    .join('');
 }
 
 /**
@@ -940,6 +1381,7 @@ async function executeGraphTool(
           'expandExtendedProperties',
           'signature',
           'font',
+          'preserveTeams',
         ].includes(paramName)
       ) {
         continue;
@@ -1065,6 +1507,18 @@ async function executeGraphTool(
     );
     body = signatureResult.body;
     body = applyDraftFont(tool.alias, body, params);
+
+    // Keep a Teams meeting attached when an event body is patched. `path` holds
+    // the resolved event path here; the query string is appended further down.
+    const teamsPreservation = await preserveTeamsOnEventUpdate({
+      toolName: tool.alias,
+      body,
+      params,
+      eventPath: path,
+      graphClient,
+      accessToken: accountAccessToken,
+    });
+    body = teamsPreservation.body;
 
     const threadingWarning = replySubjectWarning(tool.alias, body);
     if (threadingWarning?.severity === 'send') {
@@ -1287,6 +1741,30 @@ async function executeGraphTool(
       text: item.text,
     }));
 
+    if (teamsPreservation.originalJoinUrl !== undefined || teamsPreservation.warnings.length > 0) {
+      const teamsWarnings = [...teamsPreservation.warnings];
+      if (!response.isError && teamsPreservation.originalJoinUrl !== undefined) {
+        const verification = await verifyTeamsAfterEventUpdate({
+          eventPath: path,
+          graphClient,
+          accessToken: accountAccessToken,
+          preservation: teamsPreservation,
+        });
+        if (verification.status) {
+          content.push({
+            type: 'text' as const,
+            text: JSON.stringify({ teamsMeeting: verification.status }),
+          });
+        }
+        teamsWarnings.push(...verification.warnings);
+      }
+      if (!response.isError) {
+        for (const message of teamsWarnings) {
+          content.push({ type: 'text' as const, text: JSON.stringify({ warning: message }) });
+        }
+      }
+    }
+
     if (threadingWarning) {
       content.push({
         type: 'text' as const,
@@ -1483,6 +1961,22 @@ export function registerGraphTools(
             "Skipped for plain-text bodies and when your body's outermost element already sets " +
             "font-family. 'none' skips it. Defaults can be changed server-side with " +
             'MS365_MCP_DRAFT_FONT_FAMILY and MS365_MCP_DRAFT_FONT_SIZE.'
+        );
+    }
+
+    if (UPDATE_EVENT_TOOLS.has(tool.alias)) {
+      paramSchema['preserveTeams'] = z
+        .enum(['auto', 'none'])
+        .optional()
+        .describe(
+          'Whether to keep an existing Teams meeting attached when you patch the event body. ' +
+            "'auto' (default) first reads the event; if it is a Teams meeting and your body does " +
+            'not already contain its join link, the existing Teams block is appended to your body ' +
+            'unchanged so the meeting and its joinUrl survive (a text body is converted to HTML). ' +
+            'If the block cannot be extracted, the update sets isOnlineMeeting: true with ' +
+            "onlineMeetingProvider 'teamsForBusiness', which creates a NEW Teams link, and the " +
+            "response says so. 'none' sends your body exactly as given: patching the body of a " +
+            'Teams event then detaches the meeting. Ignored when body.isOnlineMeeting is false.'
         );
     }
 

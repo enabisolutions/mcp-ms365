@@ -30,6 +30,13 @@ describe('buildMcpServerInstructions', () => {
     expect(s).toContain('isOnlineMeeting: false');
   });
 
+  it('documents Teams meeting preservation when patching an event body', () => {
+    const s = buildMcpServerInstructions({ ...baseCtx, discovery: false });
+    expect(s).toContain('update-calendar-event');
+    expect(s).toContain('detach');
+    expect(s).toContain("preserveTeams: 'none'");
+  });
+
   it('does not suggest account switching when multiAccount is false', () => {
     const s = buildMcpServerInstructions({ ...baseCtx, discovery: false, multiAccount: false });
     expect(s).not.toContain('Multiple accounts');
