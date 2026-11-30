@@ -473,7 +473,7 @@
     "method": "patch",
     "toolName": "update-calendar-event",
     "scopes": ["Calendars.ReadWrite"],
-    "llmTip": "CRITICAL: Do not try to guess the email address of the recipients. Use the list-users tool to find the email address of the recipients. WARNING: Setting attendees replaces the entire attendee list \u2014 include all attendees, not just new ones."
+    "llmTip": "CRITICAL: Do not try to guess the email address of the recipients. Use the list-users tool to find the email address of the recipients. WARNING: Setting attendees replaces the entire attendee list \u2014 include all attendees, not just new ones. WARNING: Patching the body of an event that is a Teams meeting detaches the meeting unless its Teams block is kept, so by default this tool reads the event first and re-appends the existing Teams block to your body (same joinUrl; a text body is converted to HTML). If that fails it creates a NEW Teams meeting and says so in the response. Pass preserveTeams: 'none' to send the body exactly as given, or isOnlineMeeting: false in the body to drop Teams on purpose. Put all changes in one call: every body or subject update emails the attendees."
   },
   {
     "pathPattern": "/me/inferenceClassification/overrides/{inferenceClassificationOverride-id}",
@@ -521,7 +521,7 @@
     "method": "patch",
     "toolName": "update-specific-calendar-event",
     "scopes": ["Calendars.ReadWrite"],
-    "llmTip": "CRITICAL: Do not try to guess the email address of the recipients. Use the list-users tool to find the email address of the recipients. WARNING: Setting attendees replaces the entire attendee list \u2014 include all attendees, not just new ones."
+    "llmTip": "CRITICAL: Do not try to guess the email address of the recipients. Use the list-users tool to find the email address of the recipients. WARNING: Setting attendees replaces the entire attendee list \u2014 include all attendees, not just new ones. WARNING: Patching the body of an event that is a Teams meeting detaches the meeting unless its Teams block is kept, so by default this tool reads the event first and re-appends the existing Teams block to your body (same joinUrl; a text body is converted to HTML). If that fails it creates a NEW Teams meeting and says so in the response. Pass preserveTeams: 'none' to send the body exactly as given, or isOnlineMeeting: false in the body to drop Teams on purpose. Put all changes in one call: every body or subject update emails the attendees."
   },
   {
     "pathPattern": "/users/{user-id}/sendMail",
